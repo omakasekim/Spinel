@@ -8,7 +8,7 @@ pub const sections = @import("sections.zig");
 pub const diff = @import("diff.zig");
 pub const abi = @import("wasm.zig");
 
-pub const version = "0.2.0";
+pub const version = "0.3.0";
 
 // WebAssembly exports (defined in wasm.zig, re-exported here so existing
 // references to them through this module keep working).
@@ -201,14 +201,23 @@ pub fn writeScan(gpa: Allocator, out: *Writer, name: []const u8, data: []const u
     var wit = entropy.WindowIterator.init(data, window, step);
     const vals = try gpa.alloc(f64, wit.count());
     defer gpa.free(vals);
+    // A term table replaces 256 divisions and logarithms per window with lookups
+    // when there are enough windows to pay for building it (bit-identical).
+    var table: []f64 = &.{};
+    defer gpa.free(table);
+    if (window <= entropy.max_table_window and vals.len * 256 >= window) {
+        table = try gpa.alloc(f64, window + 1);
+        entropy.fillTermTable(table);
+        wit = entropy.WindowIterator.initTable(data, window, step, table);
+    }
     for (vals) |*v| v.* = wit.next().?;
     const profile = try downsample(gpa, vals, opts.width);
     defer gpa.free(profile);
 
-    const n_regions = entropy.findHighEntropyRegions(data, window, step, opts.threshold, &.{});
+    const n_regions = entropy.findHighEntropyRegionsFromValues(vals, window, step, opts.threshold, &.{});
     const regions = try gpa.alloc(entropy.Region, n_regions);
     defer gpa.free(regions);
-    _ = entropy.findHighEntropyRegions(data, window, step, opts.threshold, regions);
+    _ = entropy.findHighEntropyRegionsFromValues(vals, window, step, opts.threshold, regions);
 
     var header: sections.Header = .{ .format = entropy.detectFormat(data) };
     if (sections.SectionIterator.init(data)) |si| header = si.header else |_| {}

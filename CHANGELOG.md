@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.3.0] - 2026-12-22
+
+### Performance
+- `spinel scan` computed every window entropy three times (once for the profile, twice for region detection). Regions now come from the profile values already computed (`findHighEntropyRegionsFromValues`).
+- Window entropy can use a table of the per-bin terms `p * log2(p)` (`fillTermTable`, `WindowIterator.initTable`), which replaces 256 divisions and logarithms per window with lookups. The terms are computed with the same operations, so results are bit-identical. `scan` uses it for windows up to 1 MiB.
+- On a 22 MB Mach-O (aarch64 macOS, ReleaseFast): default scan 0.26 s to 0.09 s; `--step 1` 23.6 s to 2.5 s. Peak memory unchanged.
+
+### Added
+- Differential test: table-based and plain window entropy agree bit for bit, and value-based and data-based region detection return identical regions (400 random cases). Tests grow from 44 to 45.
+
+### Changed
+- `spinel_version` returns `0x000300`.
+
 ## [0.2.0] - 2026-11-20
 
 ### Added

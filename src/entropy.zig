@@ -95,6 +95,36 @@ pub fn entropyFromCounts(counts: *const [256]u64, total: u64) f64 {
     return entropy;
 }
 
+/// Fills `table[c]` with the term `p * log2(p)`, p = c / total, that
+/// `entropyFromCounts` subtracts for a bin holding `c` of `total` samples.
+/// `table.len` must be `total + 1`. The terms are computed with the same
+/// operations, so `entropyFromTable` returns bit-identical results.
+pub fn fillTermTable(table: []f64) void {
+    const total = table.len - 1;
+    table[0] = 0;
+    if (total == 0) return;
+    const n: f64 = @floatFromInt(total);
+    for (table[1..], 1..) |*t, c| {
+        const p: f64 = @as(f64, @floatFromInt(c)) / n;
+        t.* = p * @log2(p);
+    }
+}
+
+/// `entropyFromCounts` with the per-bin terms looked up in a table from
+/// `fillTermTable` (no division or logarithm per bin).
+pub fn entropyFromTable(counts: *const [256]u64, table: []const f64) f64 {
+    if (table.len <= 1) return 0.0;
+    var entropy: f64 = 0.0;
+    for (counts) |c| {
+        if (c > 0) entropy -= table[@intCast(c)];
+    }
+    return entropy;
+}
+
+/// Largest window for which `WindowIterator.initTable` callers should build a
+/// term table (8 MiB of f64).
+pub const max_table_window: usize = 1 << 20;
+
 /// Computes Shannon entropy over a byte slice. Value range is [0.0, 8.0].
 pub fn calculateEntropy(data: []const u8) f64 {
     if (data.len == 0) return 0.0;
@@ -118,6 +148,8 @@ pub const WindowIterator = struct {
     /// Start offset of the window currently held in `counts`, if any.
     loaded: ?usize = null,
     done: bool = false,
+    /// Optional term table of length `window + 1` (see `fillTermTable`).
+    table: ?[]const f64 = null,
 
     pub fn init(data: []const u8, window: usize, step: usize) WindowIterator {
         return .{
@@ -126,6 +158,15 @@ pub const WindowIterator = struct {
             .step = step,
             .done = window == 0 or step == 0 or window > data.len,
         };
+    }
+
+    /// Like `init`, but evaluates each window through a term table of length
+    /// `window + 1` filled by `fillTermTable`. Results are bit-identical.
+    pub fn initTable(data: []const u8, window: usize, step: usize, table: []const f64) WindowIterator {
+        std.debug.assert(table.len == window + 1);
+        var it = init(data, window, step);
+        it.table = table;
+        return it;
     }
 
     /// Number of windows the iterator produces in total.
@@ -150,7 +191,7 @@ pub const WindowIterator = struct {
             self.reload(start);
         }
         self.loaded = start;
-        const h = entropyFromCounts(&self.counts, w);
+        const h = if (self.table) |t| entropyFromTable(&self.counts, t) else entropyFromCounts(&self.counts, w);
         // Advance without overflowing: stop when the next window would not fit.
         const remaining = self.data.len - start - w;
         if (self.step > remaining) {
@@ -219,35 +260,57 @@ pub const Region = extern struct {
 /// number found, so a caller can size a buffer with an empty `out`.
 pub fn findHighEntropyRegions(data: []const u8, window: usize, step: usize, threshold: f64, out: []align(1) Region) usize {
     var it = WindowIterator.init(data, window, step);
-    var total: usize = 0;
-    var open = false;
-    var cur_start: usize = 0;
-    var cur_end: usize = 0;
-    var sum: f64 = 0;
-    var n: usize = 0;
-    var peak: f64 = 0;
+    var m = RegionMerger{ .window = window, .threshold = threshold, .out = out };
     var start: usize = 0;
-    while (it.next()) |h| : (start += step) {
-        if (h >= threshold) {
-            if (open and start <= cur_end) {
-                cur_end = start + window;
-            } else {
-                if (open) emitRegion(out, &total, cur_start, cur_end, sum, n, peak);
-                open = true;
-                cur_start = start;
-                cur_end = start + window;
-                sum = 0;
-                n = 0;
-                peak = 0;
-            }
-            sum += h;
-            n += 1;
-            peak = @max(peak, h);
-        }
-    }
-    if (open) emitRegion(out, &total, cur_start, cur_end, sum, n, peak);
-    return total;
+    while (it.next()) |h| : (start += step) m.push(start, h);
+    return m.finish();
 }
+
+/// `findHighEntropyRegions` over window entropies that were already computed
+/// (`vals[i]` is the window starting at `i * step`), so a caller that keeps the
+/// profile does not evaluate every window again. Same results.
+pub fn findHighEntropyRegionsFromValues(vals: []const f64, window: usize, step: usize, threshold: f64, out: []align(1) Region) usize {
+    var m = RegionMerger{ .window = window, .threshold = threshold, .out = out };
+    for (vals, 0..) |h, i| m.push(i * step, h);
+    return m.finish();
+}
+
+const RegionMerger = struct {
+    window: usize,
+    threshold: f64,
+    out: []align(1) Region,
+    total: usize = 0,
+    open: bool = false,
+    cur_start: usize = 0,
+    cur_end: usize = 0,
+    sum: f64 = 0,
+    n: usize = 0,
+    peak: f64 = 0,
+
+    fn push(self: *RegionMerger, start: usize, h: f64) void {
+        if (!(h >= self.threshold)) return;
+        if (self.open and start <= self.cur_end) {
+            self.cur_end = start + self.window;
+        } else {
+            if (self.open) emitRegion(self.out, &self.total, self.cur_start, self.cur_end, self.sum, self.n, self.peak);
+            self.open = true;
+            self.cur_start = start;
+            self.cur_end = start + self.window;
+            self.sum = 0;
+            self.n = 0;
+            self.peak = 0;
+        }
+        self.sum += h;
+        self.n += 1;
+        self.peak = @max(self.peak, h);
+    }
+
+    fn finish(self: *RegionMerger) usize {
+        if (self.open) emitRegion(self.out, &self.total, self.cur_start, self.cur_end, self.sum, self.n, self.peak);
+        self.open = false;
+        return self.total;
+    }
+};
 
 fn emitRegion(out: []align(1) Region, total: *usize, start: usize, end: usize, sum: f64, n: usize, peak: f64) void {
     if (total.* < out.len) {
@@ -450,4 +513,43 @@ test "fat Mach-O is detected but Java class files are not" {
     // Java 8 class file: minor 0, major 52.
     try testing.expectEqual(BinaryFormat.raw, detectFormat("\xCA\xFE\xBA\xBE\x00\x00\x00\x34"));
     try testing.expectEqual(BinaryFormat.raw, detectFormat("\xCA\xFE\xBA\xBE"));
+}
+
+test "term-table window entropy and value-based regions are bit-identical" {
+    var prng = std.Random.DefaultPrng.init(0x7AB1E);
+    const r = prng.random();
+    var data: [3000]u8 = undefined;
+    var table_buf: [302]f64 = undefined;
+    var vals: [3001]f64 = undefined;
+    var ra: [64]Region = undefined;
+    var rb: [64]Region = undefined;
+    var case: usize = 0;
+    while (case < 400) : (case += 1) {
+        const len = r.uintLessThan(usize, data.len + 1);
+        const alphabet: u16 = switch (case % 3) {
+            0 => 256,
+            1 => 5,
+            else => 2,
+        };
+        for (data[0..len]) |*b| b.* = @intCast(r.uintLessThan(u16, alphabet));
+        const window = 1 + r.uintLessThan(usize, 300);
+        const step = 1 + r.uintLessThan(usize, 400);
+        const table = table_buf[0 .. window + 1];
+        fillTermTable(table);
+        var plain = WindowIterator.init(data[0..len], window, step);
+        var tabled = WindowIterator.initTable(data[0..len], window, step, table);
+        var n: usize = 0;
+        while (plain.next()) |a| : (n += 1) {
+            const b = tabled.next().?;
+            try testing.expectEqual(@as(u64, @bitCast(a)), @as(u64, @bitCast(b)));
+            vals[n] = a;
+        }
+        try testing.expectEqual(@as(?f64, null), tabled.next());
+        const thresholds = [_]f64{ 0.5, 1.0, 2.0, 7.0 };
+        const threshold = thresholds[case % 4];
+        const na = findHighEntropyRegions(data[0..len], window, step, threshold, &ra);
+        const nb = findHighEntropyRegionsFromValues(vals[0..n], window, step, threshold, &rb);
+        try testing.expectEqual(na, nb);
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(ra[0..@min(na, ra.len)]), std.mem.sliceAsBytes(rb[0..@min(nb, rb.len)]));
+    }
 }
