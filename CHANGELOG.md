@@ -2,6 +2,20 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+### Fixed
+- `diff` compared every matched pair of sections without a limit, so two small files whose section tables all claim the whole file kept it busy for minutes. The comparison now has a work cap; pairs past it are reported as `not_compared` (new JSON count and status).
+- `diff` called a section unchanged when only its executable or writable flag changed. It is now modified, and the text output shows the flag change.
+- Sections of a dSYM file that carry no data (file offset 0) were measured from the Mach-O header and got an invented entropy. They are now marked as having no file data.
+- `spinel_block_diff` overflowed for block sizes near the 32-bit limit.
+- `diff` reported an out-of-memory condition as "sections unavailable"; it now fails with exit status 1.
+- A failed write to standard output says so, with exit status 1.
+
+### Added
+- PE section names in the base64 form `//AAAAAA`, which LLVM writes for string table offsets past 9,999,999, are resolved.
+- Tests for each point above, and an allocation-failure test over `scan`, `sections` and `diff`. Tests grow from 45 to 51.
+
 ## [0.3.0] - 2026-12-22
 
 ### Performance

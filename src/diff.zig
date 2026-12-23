@@ -62,11 +62,11 @@ pub const BlockStatus = enum(u8) {
 fn blockSlice(data: []const u8, block: usize, i: usize) []const u8 {
     const start = i * block;
     if (start >= data.len) return data[data.len..];
-    return data[start..@min(data.len, start + block)];
+    return data[start..][0..@min(data.len - start, block)];
 }
 
 fn blockCount(len: usize, block: usize) usize {
-    return (len + block - 1) / block;
+    return len / block + @intFromBool(len % block != 0);
 }
 
 /// Positional block comparison. Writes one `BlockStatus` byte (identical,
@@ -119,7 +119,7 @@ pub const BlockReport = struct {
         gpa.free(self.ranges);
     }
 
-    /// Fraction of the new file's blocks that are identical in place or relocated.
+    /// Identical plus relocated blocks as a share of the longer file's block count.
     pub fn similarity(self: BlockReport) f64 {
         if (self.blocks_new == 0) return if (self.blocks_old == 0) 1.0 else 0.0;
         const same: f64 = @floatFromInt(self.identical + self.moved);
@@ -213,6 +213,9 @@ pub const SectionStatus = enum {
     modified,
     added,
     removed,
+    /// Present in both files, but the comparison work budget was exhausted
+    /// before this pair (only possible with hostile, heavily overlapping tables).
+    not_compared,
 
     pub fn label(self: SectionStatus) []const u8 {
         return @tagName(self);
@@ -235,7 +238,10 @@ fn sectionBytes(data: []const u8, s: SectionInfo) []const u8 {
     return clampSlice(data, s.offset, s.offset +| s.size);
 }
 
-/// Matches sections by (segment, name, occurrence) and classifies each pair.
+/// Matches sections by (segment, name, occurrence) and classifies each pair. A
+/// pair whose content, size or executable/writable flags differ is modified. The
+/// bytes compared are capped at 32 passes over both inputs plus 16 MiB; pairs past
+/// the cap are reported as `not_compared`.
 /// Old-file order is kept; sections only present in the new file follow in
 /// new-file order. The returned slice is owned by the caller.
 pub fn diffSections(
@@ -262,6 +268,7 @@ pub fn diffSections(
     const matched = try arena.alloc(bool, new.len);
     @memset(matched, false);
 
+    var budget: u64 = (@as(u64, old_data.len) +| new_data.len) *| 32 +| (16 << 20);
     var out: std.ArrayList(SectionDelta) = .empty;
     errdefer out.deinit(gpa);
     for (old) |so| {
@@ -277,7 +284,15 @@ pub fn diffSections(
         const sn = new[j];
         const bo = sectionBytes(old_data, so);
         const bn = sectionBytes(new_data, sn);
-        const same = so.size == sn.size and so.mem_size == sn.mem_size and std.mem.eql(u8, bo, bn);
+        const work = @as(u64, bo.len) + bn.len;
+        if (work > budget) {
+            try out.append(gpa, .{ .status = .not_compared, .name = so.name, .segment = so.segment, .old = so, .new = sn });
+            continue;
+        }
+        budget -= work;
+        const same = so.size == sn.size and so.mem_size == sn.mem_size and
+            so.flags.executable == sn.flags.executable and so.flags.writable == sn.flags.writable and
+            so.flags.nobits == sn.flags.nobits and std.mem.eql(u8, bo, bn);
         try out.append(gpa, .{
             .status = if (same) .unchanged else .modified,
             .name = so.name,
@@ -422,4 +437,43 @@ test "section diff pairs by name and occurrence" {
     try testing.expectEqual(SectionStatus.removed, d[3].status);
     try testing.expectEqual(SectionStatus.added, d[4].status);
     try testing.expectEqualStrings(".new", d[4].name);
+}
+
+test "a block size near the integer limit does not overflow" {
+    const max = std.math.maxInt(usize);
+    var out: [4]u8 = undefined;
+    try testing.expectEqual(@as(usize, 1), blockDiff("abc", "abd", max, &out));
+    try testing.expectEqual(@as(u8, 1), out[0]);
+    try testing.expectEqual(@as(usize, 1), blockDiff("abc", "", max - 1, &out));
+    try testing.expectEqual(@as(u8, 2), out[0]);
+    try testing.expectEqual(@as(usize, 0), blockDiff("", "", max, &out));
+}
+
+test "a section whose permissions changed is modified even with equal bytes" {
+    const gpa = testing.allocator;
+    var s: SectionInfo = .{ .name = ".text", .offset = 0, .size = 4, .entropy = 0, .is_packed = false, .mem_size = 4, .flags = .{ .executable = true } };
+    const old = [_]SectionInfo{s};
+    s.flags.writable = true;
+    const new = [_]SectionInfo{s};
+    const d = try diffSections(gpa, "AAAA", &old, "AAAA", &new);
+    defer gpa.free(d);
+    try testing.expectEqual(SectionStatus.modified, d[0].status);
+    try testing.expectEqual(@as(u64, 0), d[0].differing_bytes);
+}
+
+test "overlapping section tables cannot make the section diff quadratic" {
+    const gpa = testing.allocator;
+    const data = try gpa.alloc(u8, 256 * 1024);
+    defer gpa.free(data);
+    @memset(data, 7);
+    const table = try gpa.alloc(SectionInfo, 4000);
+    defer gpa.free(table);
+    @memset(table, .{ .name = ".big", .offset = 0, .size = data.len, .entropy = 0, .is_packed = false, .mem_size = data.len });
+    const d = try diffSections(gpa, data, table, data, table);
+    defer gpa.free(d);
+    var compared: u64 = 0;
+    for (d) |x| compared += if (x.status == .not_compared) 0 else 2 * data.len;
+    try testing.expectEqual(SectionStatus.unchanged, d[0].status);
+    try testing.expectEqual(SectionStatus.not_compared, d[d.len - 1].status);
+    try testing.expect(compared <= 2 * data.len * 32 + (16 << 20));
 }

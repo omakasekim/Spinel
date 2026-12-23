@@ -52,7 +52,8 @@ pub fn main(init: std.process.Init) !void {
         break :blk error.Usage;
     };
     result catch |err| {
-        out.flush() catch {};
+        if (err == error.WriteFailed) writeFailure(out_file.err);
+        out.flush() catch writeFailure(out_file.err);
         switch (err) {
             error.Usage => std.process.exit(2),
             error.Reported => std.process.exit(1),
@@ -70,7 +71,12 @@ pub fn main(init: std.process.Init) !void {
             },
         }
     };
-    try out.flush();
+    out.flush() catch writeFailure(out_file.err);
+}
+
+fn writeFailure(cause: ?Io.File.Writer.Error) noreturn {
+    std.debug.print("spinel: cannot write the output: {s}\n", .{if (cause) |e| @errorName(e) else "out of memory"});
+    std.process.exit(1);
 }
 
 const usage_text =
@@ -398,17 +404,18 @@ const SideSections = struct {
     header: sections.Header,
 };
 
-fn loadSide(gpa: Allocator, data: []const u8, slice: u32) SideSections {
+fn loadSide(gpa: Allocator, data: []const u8, slice: u32) Allocator.Error!SideSections {
     const owned = sections.analyzeAlloc(gpa, data, slice) catch |e| {
+        if (e == error.OutOfMemory) return error.OutOfMemory;
         return .{ .owned = null, .err = e, .header = .{ .format = entropy.detectFormat(data) } };
     };
     return .{ .owned = owned, .err = null, .header = owned.summary.header };
 }
 
 pub fn writeDiff(gpa: Allocator, out: *Writer, old_name: []const u8, old: []const u8, new_name: []const u8, new: []const u8, opts: DiffOptions) !void {
-    const sa = loadSide(gpa, old, opts.slice);
+    const sa = try loadSide(gpa, old, opts.slice);
     defer if (sa.owned) |o| o.deinit(gpa);
-    const sb = loadSide(gpa, new, opts.slice);
+    const sb = try loadSide(gpa, new, opts.slice);
     defer if (sb.owned) |o| o.deinit(gpa);
 
     const have_sections = sa.owned != null and sb.owned != null and
@@ -419,7 +426,7 @@ pub fn writeDiff(gpa: Allocator, out: *Writer, old_name: []const u8, old: []cons
         &.{};
     defer if (have_sections) gpa.free(deltas);
     const side_err: ?anyerror = if (sa.err) |e| e else sb.err;
-    var counts: [4]usize = @splat(0);
+    var counts: [5]usize = @splat(0);
     for (deltas) |d| counts[@backingInt(d.status)] += 1;
 
     const rep = try diff.blockReport(gpa, old, new, opts.block);
@@ -432,7 +439,7 @@ pub fn writeDiff(gpa: Allocator, out: *Writer, old_name: []const u8, old: []cons
         try writeSideJson(out, new_name, new, sb.header);
         try out.print(",\"identical\":{},\"sections\":{{\"available\":{}", .{ std.mem.eql(u8, old, new), have_sections });
         if (side_err) |e| try out.print(",\"error\":\"{s}\"", .{@errorName(e)});
-        try out.print(",\"unchanged\":{d},\"modified\":{d},\"added\":{d},\"removed\":{d},\"changes\":[", .{ counts[0], counts[1], counts[2], counts[3] });
+        try out.print(",\"unchanged\":{d},\"modified\":{d},\"added\":{d},\"removed\":{d},\"not_compared\":{d},\"changes\":[", .{ counts[0], counts[1], counts[2], counts[3], counts[4] });
         var first = true;
         for (deltas) |d| {
             if (d.status == .unchanged and !opts.all) continue;
@@ -471,16 +478,31 @@ pub fn writeDiff(gpa: Allocator, out: *Writer, old_name: []const u8, old: []cons
     }
     if (have_sections) {
         try out.print("sections: {d} unchanged, {d} modified, {d} added, {d} removed\n", .{ counts[0], counts[1], counts[2], counts[3] });
+        if (counts[4] > 0) try out.print("note:     comparison work budget exhausted; {d} sections were not compared\n", .{counts[4]});
         for (deltas) |d| {
             if (d.status == .unchanged and !opts.all) continue;
             try out.print("  {s:<9} ", .{d.status.label()});
+            if (d.status == .not_compared) {
+                try writePadded(out, d.old.?, 24);
+                try out.print(" size {d} -> {d}\n", .{ d.old.?.size, d.new.?.size });
+                continue;
+            }
             try writePadded(out, d.old orelse d.new.?, 24);
             const so = d.old;
             const sn = d.new;
             if (so != null and sn != null) {
-                try out.print(" size {d} -> {d}  entropy {d:.3} -> {d:.3}  distance {d:.4}  differing {d}\n", .{
+                try out.print(" size {d} -> {d}  entropy {d:.3} -> {d:.3}  distance {d:.4}  differing {d}", .{
                     so.?.size, sn.?.size, so.?.entropy, sn.?.entropy, d.distance, d.differing_bytes,
                 });
+                const fo = so.?.flags;
+                const fw = sn.?.flags;
+                if (fo.executable != fw.executable or fo.writable != fw.writable) {
+                    try out.print("  flags {s}{s} -> {s}{s}", .{
+                        if (fo.executable) "x" else "-", if (fo.writable) "w" else "-",
+                        if (fw.executable) "x" else "-", if (fw.writable) "w" else "-",
+                    });
+                }
+                try out.writeByte('\n');
             } else {
                 const s = so orelse sn.?;
                 try out.print(" size {d}  entropy {d:.3}\n", .{ s.size, s.entropy });
@@ -715,6 +737,40 @@ test "diff json is valid for raw inputs and counts blocks" {
     // is the same constant data, so the modified one is not a relocation.
     try testing.expectEqual(@as(i64, 7), blocks.get("identical").?.integer);
     try testing.expectEqual(@as(i64, 1), blocks.get("differing_bytes").?.integer);
+}
+
+fn everyCommand(gpa: Allocator, old: []const u8, new: []const u8) !void {
+    var aw: Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    for ([_]bool{ false, true }) |json| {
+        writeScan(gpa, &aw.writer, "f", old, .{ .window = 64, .step = 32, .threshold = 1.0, .json = json }) catch |e| return oom(e);
+        writeSections(gpa, &aw.writer, "f", old, 0, json) catch |e| return oom(e);
+        writeDiff(gpa, &aw.writer, "a", old, "b", new, .{ .block = 128, .all = true, .json = json }) catch |e| return oom(e);
+    }
+    // Every section list was built: nothing was reported as unavailable.
+    if (std.mem.indexOf(u8, aw.written(), "OutOfMemory") != null) return error.HiddenOutOfMemory;
+}
+
+/// An allocating writer reports a failed allocation as WriteFailed.
+fn oom(e: anyerror) anyerror {
+    return if (e == error.WriteFailed) error.OutOfMemory else e;
+}
+
+test "every allocation failure in scan, sections and diff is reported and leaks nothing" {
+    var old: [1024]u8 = @splat(0);
+    @memcpy(old[0..6], "\x7FELF\x02\x01");
+    std.mem.writeInt(u64, old[0x28..0x30], 128, .little);
+    std.mem.writeInt(u16, old[0x3A..0x3C], 64, .little);
+    std.mem.writeInt(u16, old[0x3C..0x3E], 3, .little);
+    for (0..3) |i| {
+        const h = 128 + i * 64;
+        std.mem.writeInt(u32, old[h + 4 ..][0..4], 1, .little);
+        std.mem.writeInt(u64, old[h + 24 ..][0..8], 256 * i, .little);
+        std.mem.writeInt(u64, old[h + 32 ..][0..8], 300, .little);
+    }
+    var new = old;
+    for (new[500..900], 0..) |*b, i| b.* = @truncate(i * 31);
+    try testing.checkAllAllocationFailures(testing.allocator, everyCommand, .{ &old, &new });
 }
 
 test "downsample keeps column maxima" {

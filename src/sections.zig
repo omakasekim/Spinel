@@ -402,11 +402,29 @@ pub const SectionIterator = struct {
         };
     }
 
-    /// Resolves a "/123" section name through the COFF string table; any other
-    /// name, or one that does not resolve, is returned unchanged.
+    /// Resolves a "/123" (decimal) or "//AAAAAA" (base64, used by LLVM for
+    /// offsets past 9,999,999) section name through the COFF string table; any
+    /// other name, or one that does not resolve, is returned unchanged.
     fn peLongName(name: []const u8, strtab: []const u8) []const u8 {
         if (name.len < 2 or name[0] != '/' or strtab.len == 0) return name;
-        const off = std.fmt.parseInt(u32, name[1..], 10) catch return name;
+        var off: u64 = 0;
+        if (name[1] == '/') {
+            if (name.len != 8) return name;
+            for (name[2..]) |c| {
+                const digit: u64 = switch (c) {
+                    'A'...'Z' => c - 'A',
+                    'a'...'z' => c - 'a' + 26,
+                    '0'...'9' => c - '0' + 52,
+                    '+' => 62,
+                    '/' => 63,
+                    else => return name,
+                };
+                off = off * 64 + digit;
+            }
+        } else for (name[1..]) |c| {
+            if (!std.ascii.isDigit(c)) return name;
+            off = off * 10 + (c - '0');
+        }
         const s = cString(strtab, off);
         return if (s.len == 0) name else s;
     }
@@ -494,7 +512,9 @@ pub const SectionIterator = struct {
                     flags = try rd(u32, img, h + 56, e);
                 }
                 const kind = flags & 0xff;
-                const nobits = kind == 0x1 or kind == 0xc or kind == 0x12; // zerofill variants
+                // Zerofill variants, and sections of a dSYM companion file, which
+                // keep their size but have file offset 0 (the Mach-O header).
+                const nobits = kind == 0x1 or kind == 0xc or kind == 0x12 or off == 0;
                 const c = clampRange(img.len, off, if (nobits) 0 else size);
                 return .{
                     .name = sectname,
@@ -1144,4 +1164,27 @@ test "packer names" {
     try testing.expectEqual(Packer.none, packerForName(".vmpx"));
     try testing.expectEqual(Packer.mpress, packerForName(".MPRESS1"));
     try testing.expectEqual(Packer.none, packerForName(".text"));
+}
+
+test "PE base64 long section names resolve, malformed ones stay as they are" {
+    const strtab = "\x10\x00\x00\x00.debug_info\x00";
+    const pe = SectionIterator.peLongName;
+    try testing.expectEqualStrings(".debug_info", pe("//AAAAAE", strtab));
+    try testing.expectEqualStrings(".debug_info", pe("/4", strtab));
+    for ([_][]const u8{ "//AAAAE", "//AAAA=E", "//////", "////////", "/+4", "/1_0", "/", "/9999999" }) |n| {
+        try testing.expectEqualStrings(n, pe(n, strtab));
+    }
+}
+
+test "dSYM sections without file data are not measured from the Mach-O header" {
+    var buf: [0x1200]u8 = undefined;
+    const len = buildMacho(&buf, .little);
+    put(u32, &buf, 32 + 72 + 72 + 48, 0, .little); // __text file offset 0
+    var out: [8]SectionInfo = undefined;
+    _ = try analyze(buf[0..len], 0, &out);
+    try testing.expectEqualStrings("__text", out[1].name);
+    try testing.expect(out[1].flags.nobits and !out[1].flags.truncated);
+    try testing.expectEqual(@as(u64, 0), out[1].size);
+    try testing.expectEqual(@as(u64, 0x400), out[1].mem_size);
+    try testing.expectEqual(@as(f64, 0), out[1].entropy);
 }

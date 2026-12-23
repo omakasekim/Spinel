@@ -262,7 +262,7 @@ pub fn findHighEntropyRegions(data: []const u8, window: usize, step: usize, thre
     var it = WindowIterator.init(data, window, step);
     var m = RegionMerger{ .window = window, .threshold = threshold, .out = out };
     var start: usize = 0;
-    while (it.next()) |h| : (start += step) m.push(start, h);
+    while (it.next()) |h| : (start +%= step) m.push(start, h);
     return m.finish();
 }
 
