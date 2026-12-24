@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## Unreleased
+## [0.4.0] - 2026-12-24
 
 ### Fixed
 - `diff` compared every matched pair of sections without a limit, so two small files whose section tables all claim the whole file kept it busy for minutes. The comparison now has a work cap; pairs past it are reported as `not_compared` (new JSON count and status).

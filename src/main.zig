@@ -8,7 +8,7 @@ pub const sections = @import("sections.zig");
 pub const diff = @import("diff.zig");
 pub const abi = @import("wasm.zig");
 
-pub const version = "0.3.0";
+pub const version = "0.4.0";
 
 // WebAssembly exports (defined in wasm.zig, re-exported here so existing
 // references to them through this module keep working).
