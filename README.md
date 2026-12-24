@@ -88,7 +88,7 @@ All header and table reads are bounds checked; truncated or inconsistent headers
 All 0.1.0 exports keep their names and signatures. In the WebAssembly build, every pointer and length pair is now checked against the current memory size, so an out-of-range call returns 0 (or a negative code) instead of trapping, and output pointers may be unaligned.
 
 ```c
-uint32_t spinel_version(void);                         // 0x000300 (0.3.0)
+uint32_t spinel_version(void);                         // 0x000400 (0.4.0)
 size_t   spinel_window_count(size_t len, size_t win, size_t step);
 size_t   spinel_buffer(size_t len);                     // scratch area, grows memory, 0 on failure
 int32_t  spinel_inspect(const uint8_t* p, size_t len, uint32_t slice, InspectRecord* out);

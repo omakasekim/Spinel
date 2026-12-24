@@ -75,7 +75,7 @@ pub export fn spinel_sliding_window(
 
 // ------------------------------------------------------------ 0.2.0 exports
 
-/// Returns `version_packed` (0x000300 for 0.3.0).
+/// Returns `version_packed` (0x000400 for 0.4.0).
 pub export fn spinel_version() u32 {
     return version_packed;
 }
