@@ -14,7 +14,7 @@ pub const sections = @import("sections.zig");
 pub const diff = @import("diff.zig");
 
 /// 0x00MMmmpp: major, minor, patch.
-pub const version_packed: u32 = 0x00_04_00;
+pub const version_packed: u32 = 0x00_04_01;
 
 const is_wasm = builtin.cpu.arch.isWasm();
 
@@ -75,7 +75,7 @@ pub export fn spinel_sliding_window(
 
 // ------------------------------------------------------------ 0.2.0 exports
 
-/// Returns `version_packed` (0x000400 for 0.4.0).
+/// Returns `version_packed` (0x000401 for 0.4.1).
 pub export fn spinel_version() u32 {
     return version_packed;
 }
@@ -317,5 +317,5 @@ test "region and diff exports" {
     try testing.expectEqual(@as(usize, 4), spinel_block_diff(&data, data.len, &other, other.len, 1024, &statuses, statuses.len));
     try testing.expectEqualSlices(u8, &.{ 0, 0, 1, 0 }, statuses[0..4]);
     try testing.expectEqual(@as(f64, 0.0), spinel_histogram_distance(&data, data.len, &data, data.len));
-    try testing.expectEqual(@as(u32, 0x000400), spinel_version());
+    try testing.expectEqual(@as(u32, 0x000401), spinel_version());
 }

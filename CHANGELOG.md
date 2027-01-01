@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [0.4.1] - 2027-01-02
 
 ### Fixed
 - A universal Mach-O whose segment claims a file offset near the 64-bit limit ended `sections` and `diff` in an integer overflow panic (Debug and ReleaseSafe builds) or showed a small wrapped offset (ReleaseFast). The offset now saturates and the entry is flagged as truncated.
