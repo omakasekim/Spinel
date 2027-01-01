@@ -581,7 +581,7 @@ pub const SectionIterator = struct {
             return .{
                 .name = segname,
                 .segment = segname,
-                .offset = s.base + c.offset,
+                .offset = s.base +| c.offset,
                 .size = c.size,
                 .entropy = 0,
                 .is_packed = false,
@@ -1058,6 +1058,23 @@ test "universal Mach-O selects slices and offsets section positions" {
     // Slice pointing past the end of the file.
     put(u32, &buf, 8 + 12, 0x10000, .big);
     try testing.expectError(error.Truncated, analyze(&buf, 0, &out));
+}
+
+test "segment offsets near the 64-bit limit in a universal slice do not overflow" {
+    var buf: [0x2800]u8 = @splat(0);
+    const len = buildMacho(buf[0x1000..][0..0x1200], .little);
+    put(u32, &buf, 0, 0xCAFEBABE, .big);
+    put(u32, &buf, 4, 1, .big);
+    put(u32, &buf, 8 + 8, 0x1000, .big);
+    put(u32, &buf, 8 + 12, @intCast(len), .big);
+    const pagezero = 0x1000 + 32;
+    put(u64, &buf, pagezero + 40, std.math.maxInt(u64) - 0xFFF, .little);
+    put(u64, &buf, pagezero + 48, 0x1000, .little);
+    var out: [8]SectionInfo = undefined;
+    _ = try analyze(&buf, 0, &out);
+    try testing.expectEqualStrings("__PAGEZERO", out[0].name);
+    try testing.expectEqual(@as(u64, std.math.maxInt(u64)), out[0].offset);
+    try testing.expect(out[0].size == 0 and out[0].flags.truncated);
 }
 
 test "malformed Mach-O load commands are rejected, not looped on" {
